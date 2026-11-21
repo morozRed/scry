@@ -227,8 +227,8 @@ fn item(it: &Item, destructive: bool, home: &Path, config: &Path) -> DiskItem {
             if names.len() == 1 { "its" } else { "their" }
         ));
     }
-    if it.stale {
-        evidence.push("changed since it was measured; the size shown is the last one read".into());
+    if it.stale && sized.is_some() {
+        evidence.push("showing the last measured size until this folder is checked again".into());
     }
     evidence.push(match &allows {
         Allows::Trash => match &it.worktree {

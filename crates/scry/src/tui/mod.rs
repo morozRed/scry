@@ -354,11 +354,13 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
         };
         let split = cache.split();
         let found = catalog::locate(home, &s.worktrees.roots, &[]);
-        let mut layout = Layout::new(&found, None, home, now, &split);
-        let look = cache.look(&layout.parts, home);
-        layout.fill(&look.cached, &look.changed());
-        if tx.send(disk(&layout.items, true)).is_err() {
-            return;
+        {
+            let mut layout = Layout::new(&found, None, home, now, &split);
+            let preview = cache.preview(&layout.parts, home);
+            layout.fill(&preview, &vec![true; preview.len()]);
+            if tx.send(disk(&layout.items, true)).is_err() {
+                return;
+            }
         }
 
         let mut scan = worktree::scan(&s.worktrees);

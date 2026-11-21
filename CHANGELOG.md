@@ -6,6 +6,13 @@ All notable changes to Scry are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The Disk tab shows cached sizes while worktrees load and checks their freshness once
+  the complete list is ready.
+- Large disk scans give FSEvents more time to report changes before falling back to a
+  full walk.
+
 ## [0.1.1] - 2026-11-20
 
 ### Fixed

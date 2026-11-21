@@ -123,6 +123,9 @@ fn worth(board: &Board) -> Option<Bars> {
 
 fn note(board: &Board) -> Option<String> {
     let list = board.disk.ready()?;
+    if list.worktrees_pending && list.items.iter().any(|i| i.size.is_some()) {
+        return Some("cached sizes".into());
+    }
     list.destructive
         .then(|| format!("≥ {} to clean up", disk_bytes(list.reclaimable)))
 }

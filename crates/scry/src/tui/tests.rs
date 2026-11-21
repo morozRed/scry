@@ -1048,6 +1048,20 @@ fn disk() -> App {
 }
 
 #[test]
+fn disk_labels_cached_tiles_until_the_complete_list_arrives() {
+    let mut a = design();
+    press(&mut a, "4");
+    if let Load::Ready(list) = &mut a.board.disk {
+        list.worktrees_pending = true;
+    }
+    let text = screen(&render(&a, 80, 24));
+    assert!(text.contains("cached sizes") && text.contains("Docker.raw"));
+    a.board.disk = design_board().disk;
+    let text = screen(&render(&a, 80, 24));
+    assert!(!text.contains("cached sizes") && text.contains("35G to clean up"));
+}
+
+#[test]
 fn disk_opens_as_a_treemap_whose_tiles_arrows_move_between() {
     let mut a = App::new(design_board(), Source::Fixture("d".into()), tinted());
     press(&mut a, "4");
