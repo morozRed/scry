@@ -12,6 +12,16 @@ All notable changes to Scry are listed here. The format follows
   the complete list is ready.
 - Large disk scans give FSEvents more time to report changes before falling back to a
   full walk.
+- For a server that forks workers, Scry now looks for the parent sharing the
+  listening socket. This lets you stop the server with `scry stop :port` or `x` even
+  when a worker last used the socket.
+- `scry stop :port` checks for up to a second after the process exits and reports
+  if the port is still in use or a new listener appears.
+
+### Changed
+
+- Disk measures the Trash once per refresh and caches its folders individually.
+- Git commands started by background scans run at a lower priority.
 
 ## [0.1.1] - 2026-11-20
 
