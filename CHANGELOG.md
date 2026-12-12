@@ -6,6 +6,8 @@ All notable changes to Scry are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-12
+
 ### Fixed
 
 - The Disk tab shows cached sizes while worktrees load and checks their freshness once
@@ -152,6 +154,7 @@ The first public release.
 - Folder walks, cleanups and the background recorder run at macOS's utility priority, so
   they give way to your own work.
 
-[Unreleased]: https://github.com/morozRed/scry/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/morozRed/scry/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/morozRed/scry/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/morozRed/scry/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/morozRed/scry/releases/tag/v0.1.0
