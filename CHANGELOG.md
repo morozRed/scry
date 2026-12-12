@@ -15,8 +15,10 @@ All notable changes to Scry are listed here. The format follows
 - For a server that forks workers, Scry now looks for the parent sharing the
   listening socket. This lets you stop the server with `scry stop :port` or `x` even
   when a worker last used the socket.
-- `scry stop :port` checks for up to a second after the process exits and reports
-  if the port is still in use or a new listener appears.
+- `scry stop :port` checks the port one second after the process exits and reports
+  if it is in use.
+- The Ports view checks that the process still holds the port before sending either
+  SIGTERM or SIGKILL. A server that closed its port while you were confirming is spared.
 
 ### Changed
 

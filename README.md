@@ -219,6 +219,12 @@ scry clean npm-cache             # delete a cache after you type its name
 scry clean worktree:~/sources/acme-wt-old --yes
 ```
 
+When a server forks workers that share its listening socket, `scry why` shows which
+worker used it last and which parent holds it. Both `scry stop :3000` and `x` in Ports
+target that parent and recheck the port before each signal. If separate processes
+listen on the same port, the CLI asks you to choose a PID. After a successful stop by
+port, the CLI checks again after one second and reports any remaining listener.
+
 ### For scripts and agents
 
 Agents use Scry through the CLI; there is no MCP server. An agent can run

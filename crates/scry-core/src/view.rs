@@ -312,6 +312,9 @@ pub struct Fact {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub pid: i32,
+    /// When selected in Ports, the listener to recheck before each signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<(crate::model::Proto, u16)>,
     /// With `pid`, the identity checked right before each signal. Unknown in a recorded
     /// board, which nothing acts on.
     #[serde(default, skip_serializing_if = "Option::is_none")]

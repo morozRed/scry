@@ -36,9 +36,8 @@ pub const TERM_GRACE: Duration = Duration::from_secs(3);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(25);
 
-/// How long a port is watched after its holder was stopped, for whatever takes it again.
+/// Give a supervisor time to reopen the listener before checking the port.
 pub const PORT_WATCH: Duration = Duration::from_secs(1);
-const PORT_POLL: Duration = Duration::from_millis(100);
 
 /// Executables under these prefixes belong to macOS.
 const SYSTEM_PREFIXES: [&str; 4] = ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"];
@@ -526,75 +525,56 @@ fn authorised_signal(
     }
 }
 
-/// Who listens on a port after the process that held it was stopped.
+/// A listener still present after the stop. The kernel's last user of the socket
+/// may have exited, so only report a pid if its open files confirm the listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Holder {
-    pub pid: i32,
-    /// It started after the stop: something, such as a launchd service with `KeepAlive` or
-    /// a process manager, started the server again. Otherwise it is an older process that
-    /// shares the socket and outlived the one stopped.
-    pub restarted: bool,
+    pub proto: Proto,
+    pub pid: Option<i32>,
 }
 
 impl Holder {
-    /// What to tell the person who wanted the port free.
-    pub fn sentence(&self, port: &str) -> String {
-        let pid = self.pid;
-        if self.restarted {
-            format!(
-                "{port} is listening again, held by pid {pid}, which started after the stop: \
-                 something restarts this server, such as a launchd service or a process \
-                 manager. Stop it there, for example with `brew services stop <name>` or \
-                 `launchctl bootout`."
-            )
-        } else {
-            format!(
-                "{port} is still held by pid {pid}, which shares the socket with the process \
-                 that was stopped."
-            )
+    pub fn sentence(&self, port: u16) -> String {
+        let label = port_label(self.proto, port);
+        match self.pid {
+            Some(pid) => format!("{label} is in use by pid {pid} after the stop."),
+            None => {
+                format!("{label} is still in use. Scry could not verify the listening process.")
+            }
         }
     }
 }
 
-/// Watches `port` for `wait` after its holder was stopped at `stopped_ms`. Returns as soon
-/// as a process started since then listens on it, and otherwise whoever still holds it when
-/// the wait is over. `None` when the port stayed free, or the socket table cannot be read.
-pub fn port_after(proto: Proto, port: u16, stopped_ms: i64, wait: Duration) -> Option<Holder> {
-    let until = Instant::now() + wait;
-    loop {
-        let holders: Vec<i32> = sys::sockets::read(proto)
-            .ok()?
-            .iter()
-            .filter(|s| s.is_listening() && s.local_port == port)
-            .map(|s| s.pid)
-            .collect();
-        let started = |pid: i32| sys::liveness(pid).map(|l| l.start_us);
-        if let Some(pid) = newest_since(&holders, stopped_ms * 1000, started) {
-            return Some(Holder {
-                pid,
-                restarted: true,
-            });
+/// Check once at the end of the grace period. A short-lived replacement may have
+/// already gone away, and a process's age cannot tell us why it took the port.
+pub fn port_after(proto: Proto, port: u16, wait: Duration) -> anyhow::Result<Option<Holder>> {
+    std::thread::sleep(wait);
+    let other = match proto {
+        Proto::Tcp => Proto::Udp,
+        Proto::Udp => Proto::Tcp,
+    };
+    for proto in [proto, other] {
+        let mut occupied = false;
+        for (s, handle) in sys::sockets::read_with_handles(proto)? {
+            if s.local_port != port || !s.is_listening() {
+                continue;
+            }
+            occupied = true;
+            if handle != 0
+                && sys::sockets::listeners(s.pid)
+                    .is_some_and(|open| open.contains(&(proto, port, handle)))
+            {
+                return Ok(Some(Holder {
+                    proto,
+                    pid: Some(s.pid),
+                }));
+            }
         }
-        if Instant::now() >= until {
-            return holders.first().map(|&pid| Holder {
-                pid,
-                restarted: false,
-            });
+        if occupied {
+            return Ok(Some(Holder { proto, pid: None }));
         }
-        std::thread::sleep(PORT_POLL);
     }
-}
-
-/// The first of `holders` that started at or after `since_us`, by `started`.
-fn newest_since(
-    holders: &[i32],
-    since_us: i64,
-    started: impl Fn(i32) -> Option<i64>,
-) -> Option<i32> {
-    holders
-        .iter()
-        .copied()
-        .find(|&pid| started(pid).is_some_and(|at| at >= since_us))
+    Ok(None)
 }
 
 fn wait_gone(host: &impl Host, id: ProcId, timeout: Duration) -> bool {
@@ -687,32 +667,27 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_that_started_after_the_stop_was_restarted() {
-        let started = |pid: i32| match pid {
-            10 => Some(900),
-            11 => Some(1_000),
-            _ => None,
-        };
-        assert_eq!(newest_since(&[10, 11], 1_000, started), Some(11));
-        assert_eq!(newest_since(&[10, 12], 1_000, started), None);
-        let again = Holder {
-            pid: 11,
-            restarted: true,
-        };
-        assert!(
-            again
-                .sentence(":8080")
-                .starts_with(":8080 is listening again")
+    fn port_after_reports_only_a_verified_holder() {
+        let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = s.local_addr().unwrap().port();
+        let me = std::process::id() as i32;
+        let expected = Some(Holder {
+            proto: Proto::Tcp,
+            pid: Some(me),
+        });
+        assert_eq!(
+            port_after(Proto::Tcp, port, Duration::ZERO).unwrap(),
+            expected
         );
-        let shared = Holder {
-            pid: 10,
-            restarted: false,
-        };
-        assert!(
-            shared
-                .sentence(":8080")
-                .starts_with(":8080 is still held by pid 10")
+        assert_eq!(
+            port_after(Proto::Udp, port, Duration::ZERO).unwrap(),
+            expected
         );
+        let unknown = Holder {
+            proto: Proto::Tcp,
+            pid: None,
+        };
+        assert!(!unknown.sentence(port).contains("pid"));
     }
 
     #[test]

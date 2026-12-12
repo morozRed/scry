@@ -1458,6 +1458,7 @@ fn report(done: &[(i32, bool)]) -> scry_core::reap::Report {
             .iter()
             .map(|&(pid, exited)| Done {
                 target: ReapTarget {
+                    port: None,
                     id: scry_core::ProcId { pid, start_us: 1 },
                     command: "x".into(),
                     session: "claude 4f2c".into(),

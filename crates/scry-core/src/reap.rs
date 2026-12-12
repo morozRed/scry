@@ -30,6 +30,8 @@ use crate::view::agents::{self, Leftover};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReapTarget {
     pub id: ProcId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<(crate::model::Proto, u16)>,
     pub command: String,
     /// The agent and the start of the session id, as `claude 0f1e2d3c`.
     pub session: String,
@@ -44,6 +46,7 @@ pub struct ReapTarget {
 impl From<&Leftover> for ReapTarget {
     fn from(l: &Leftover) -> Self {
         ReapTarget {
+            port: None,
             id: ProcId {
                 pid: l.pid,
                 start_us: l.start_us,
@@ -457,7 +460,7 @@ fn stop_target(t: &ReapTarget) -> StopTarget {
         id: t.id,
         process: t.command.clone(),
         worker_of: None,
-        port: None,
+        port: t.port,
     }
 }
 
@@ -507,6 +510,7 @@ pub fn stop_one(
 ) -> Done {
     let target = ReapTarget {
         id: t.id,
+        port: t.port,
         command: t.process.clone(),
         session: String::new(),
         session_id: None,
@@ -618,6 +622,7 @@ mod tests {
 
     fn target(pid: i32, start_us: i64) -> ReapTarget {
         ReapTarget {
+            port: None,
             id: ProcId { pid, start_us },
             command: format!("job {pid}"),
             session: "claude s1".into(),
@@ -653,7 +658,7 @@ mod tests {
         }
 
         fn holds_port(&self, _: i32, _: crate::model::Proto, _: u16) -> Option<bool> {
-            unreachable!("reap names no ports")
+            Some(false)
         }
 
         fn watch(&self, pid: i32) -> std::io::Result<Box<dyn control::Watch>> {
@@ -740,6 +745,36 @@ mod tests {
                 .push(format!("{} {}", d.target.id.pid, d.result()));
             Ok(())
         }
+    }
+
+    #[test]
+    fn closing_a_selected_port_refuses_both_stop_and_escalation() {
+        let host = Fake {
+            alive: RefCell::new(HashMap::from([(123, 1)])),
+            ..Fake::default()
+        };
+        let mut t = target(123, 1);
+        t.port = Some((crate::model::Proto::Tcp, 3000));
+        let targets = [t];
+        let mut audit = Rows::new(&host.log);
+        for report in [
+            run_on(
+                &host,
+                &targets,
+                false,
+                Duration::ZERO,
+                &mut Everything,
+                &mut audit,
+                &mut |_| {},
+            ),
+            kill_all_on(&host, &targets, &mut Everything, &mut audit, &mut |_| {}),
+        ] {
+            assert!(matches!(
+                report.done[0].refusal,
+                Some(Refusal::NotHolding { pid: 123, .. })
+            ));
+        }
+        assert!(host.alive.borrow().contains_key(&123));
     }
 
     #[test]

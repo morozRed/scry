@@ -289,6 +289,7 @@ fn act(req: &Request) -> std::result::Result<Report, String> {
         .targets
         .iter()
         .map(|t| ReapTarget {
+            port: t.port,
             // A row without a start time cannot pass the identity check, so it is refused.
             id: ProcId {
                 pid: t.pid,

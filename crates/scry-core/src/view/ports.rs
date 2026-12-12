@@ -24,6 +24,9 @@ pub struct PortRow {
     /// Bound addresses, `*` for any.
     pub addresses: Vec<String>,
     pub pid: i32,
+    /// Workers that last used a socket held by this parent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_pids: Vec<i32>,
     /// `None` when the pid is not in the process list.
     pub start_us: Option<i64>,
     /// The command label, such as `next dev --port 3000`, for the viewer's own processes;
@@ -121,6 +124,7 @@ impl PortRow {
         (self.mine() && self.start_us.is_some() && self.state != Some(State::System)).then(|| {
             Target {
                 pid: self.pid,
+                port: Some((self.proto, self.port)),
                 start_us: self.start_us,
                 command: self.holder(),
                 session: self.session.as_ref().map(SessionRef::short),
@@ -201,7 +205,11 @@ fn row(
         None if uid != snap.viewer_uid => Some(State::System),
         None => None,
     };
+    let mut worker_pids: Vec<_> = sockets.iter().filter_map(|s| s.last_pid).collect();
+    worker_pids.sort_unstable();
+    worker_pids.dedup();
     let mut r = PortRow {
+        worker_pids,
         proto,
         port,
         addresses,
@@ -384,7 +392,7 @@ fn evidence(snap: &Snapshot, r: &PortRow) -> Vec<Proof> {
         detail,
     };
     let mut ev = Vec::new();
-    let mut seen: Vec<(String, usize)> = Vec::new();
+    let mut seen: Vec<(String, i32, usize)> = Vec::new();
     for s in snap.sockets.iter().filter(|s| {
         s.is_listening() && s.local_port == r.port && s.proto == r.proto && s.pid == r.pid
     }) {
@@ -403,12 +411,16 @@ fn evidence(snap: &Snapshot, r: &PortRow) -> Vec<Proof> {
             address(s.local_ip),
             s.local_port
         );
-        match seen.iter_mut().find(|(l, _)| *l == line) {
-            Some((_, n)) => *n += 1,
-            None => seen.push((line, 1)),
+        let last = s.last_pid.unwrap_or(s.pid);
+        match seen
+            .iter_mut()
+            .find(|(l, pid, _)| *l == line && *pid == last)
+        {
+            Some((_, _, n)) => *n += 1,
+            None => seen.push((line, last, 1)),
         }
     }
-    for (line, n) in seen {
+    for (line, last, n) in seen {
         let times = if n > 1 {
             format!(" ({n} sockets)")
         } else {
@@ -416,11 +428,14 @@ fn evidence(snap: &Snapshot, r: &PortRow) -> Vec<Proof> {
         };
         ev.push(Proof {
             strength: Strength::Observed,
-            detail: format!(
-                "{line}{times} in the kernel socket table, last used by pid {}.",
-                r.pid
-            ),
+            detail: format!("{line}{times} in the kernel socket table, last used by pid {last}."),
         });
+        if last != r.pid {
+            ev.push(exact(format!(
+                "Its ancestor pid {} holds the same listening socket.",
+                r.pid
+            )));
+        }
     }
     if r.start_us.is_none() {
         ev.push(Proof {
@@ -725,6 +740,30 @@ mod tests {
     }
 
     #[test]
+    fn why_distinguishes_the_listener_from_the_last_worker() {
+        let mut snap = typical();
+        for socket in snap.sockets.iter_mut().filter(|s| s.local_port == 3000) {
+            socket.last_pid = Some(1330);
+        }
+        let why = Why::build(&snap, 3000, None);
+        let holder = &why.holders[0];
+        assert_eq!(holder.row.pid, 1320);
+        assert_eq!(holder.row.worker_pids, [1330]);
+        assert!(
+            holder
+                .evidence
+                .iter()
+                .any(|e| e.detail.contains("last used by pid 1330"))
+        );
+        assert!(
+            holder
+                .evidence
+                .iter()
+                .any(|e| e.detail.contains("ancestor pid 1320"))
+        );
+    }
+
+    #[test]
     fn rows_carry_what_the_tui_draws() {
         let snap = typical();
         let view = PortsView::build(&snap, None);
@@ -742,6 +781,7 @@ mod tests {
         );
         let target = next.stop_target().expect("yours");
         assert_eq!((target.pid, target.command.as_str()), (1320, "next dev"));
+        assert_eq!(target.port, Some((Proto::Tcp, 3000)));
         assert_eq!(target.session.as_deref(), Some("claude 7f3a9c2e"));
         let ssh = by_port(22);
         assert_eq!(ssh.state, Some(State::System));
