@@ -136,6 +136,10 @@ takes and coloured by kind, with what Scry can clean up hatched. The arrow keys 
 tiles; `v` switches to a list ranked by what deleting each would free. `t` cleans up the
 selected item in the one way it allows.
 
+Disk shows cached sizes while it finds worktrees. A trailing `…` in the list marks a
+size that still needs checking. The Trash is measured once per refresh. Its folder
+sizes are cached in memory until you quit Scry.
+
 ### 5 Worktrees
 
 <picture>

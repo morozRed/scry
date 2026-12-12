@@ -310,6 +310,8 @@ for only on `r`). Worktrees and the disk are read together when either view open
 Disk labels the catalog preview "cached sizes" while git reads the worktrees. Scry then
 checks the complete list against FSEvents and walks the parts that need measuring.
 In the list, a size ends in `…` while Scry checks or remeasures its folder.
+The preview omits the cleanup total until the worktree list arrives. The Trash
+is measured last, so the list can show updated sizes while it finishes.
 Walking everything once took about 50 s on the reference Mac, so this reading never runs
 on a timer: coming back to the view reads it again when the last reading is over 2
 minutes old. `r` asks for a process reading at once, and on Disk or Worktrees for a disk

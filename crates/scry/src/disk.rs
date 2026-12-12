@@ -68,7 +68,7 @@ pub fn read() -> Result<Disk> {
         &paths,
         config.destructive,
         false,
-        Some(disk::trash::size_cached(&home, &cache)),
+        Some(disk::trash::size(&home, cache.store())),
     );
     Ok(Disk {
         reading,

@@ -588,7 +588,11 @@ impl App {
             && let Some(started) = f.worktrees
         {
             let sizing = match self.tab {
-                Tab::Disk => self.board.disk.ready().is_some_and(|d| d.sizing),
+                Tab::Disk => self
+                    .board
+                    .disk
+                    .ready()
+                    .is_some_and(|d| d.sizing && !d.worktrees_pending),
                 _ => self.board.worktrees.ready().is_some_and(|w| w.sizing),
             };
             let doing = match (sizing, self.tab) {

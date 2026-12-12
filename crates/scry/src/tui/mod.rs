@@ -342,6 +342,7 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
     let home = &s.worktrees.home;
     // Sized last in each reading, so the lists never wait for it; until then the one from
     // the reading before shows.
+    let trash_cache = disk::trash::TrashCache::default();
     let mut trash = None;
     while asks.recv().is_ok() {
         while asks.try_recv().is_ok() {}
@@ -360,8 +361,7 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
         let found = catalog::locate(home, &s.worktrees.roots, &[]);
         {
             let mut layout = Layout::new(&found, None, home, now, &split);
-            let preview = cache.preview(&layout.parts, home);
-            layout.fill(&preview, &vec![true; preview.len()]);
+            layout.preview(&cache, home);
             if tx.send(disk(&layout.items, true, &trash)).is_err() {
                 return;
             }
@@ -388,13 +388,18 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
             let measured = layout.worktree_sizes(&scan);
             worktree::apply_sizes(&mut scan, measured);
             layout.relabel(&scan, home, now);
-            if tx.send(worktrees(&scan, false)).is_err() {
+            if tx.send(worktrees(&scan, false)).is_err()
+                || tx.send(disk(&layout.items, false, &trash)).is_err()
+            {
                 return;
             }
         }
-        trash = Some(disk::trash::size_cached(home, &cache));
-        if tx.send(disk(&layout.items, false, &trash)).is_err() {
-            return;
+        let measured = trash_cache.size(home, cache.store());
+        if trash.as_ref() != Some(&measured) {
+            trash = Some(measured);
+            if tx.send(disk(&layout.items, false, &trash)).is_err() {
+                return;
+            }
         }
         if tx.send(Update::StorageDone).is_err() {
             return;

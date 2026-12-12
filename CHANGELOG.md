@@ -9,7 +9,8 @@ All notable changes to Scry are listed here. The format follows
 ### Fixed
 
 - The Disk tab shows cached sizes while worktrees load and checks their freshness once
-  the complete list is ready.
+  the complete list is ready. It hides the cleanup total during the preview and
+  discards cached sizes for folders that have been replaced.
 - Large disk scans give FSEvents more time to report changes before falling back to a
   full walk.
 - For a server that forks workers, Scry now looks for the parent sharing the
@@ -22,7 +23,8 @@ All notable changes to Scry are listed here. The format follows
 
 ### Changed
 
-- Disk measures the Trash once per refresh and caches its folders individually.
+- Disk measures the Trash once per refresh and caches its folder sizes in memory.
+  A symlink or mounted volume no longer redirects a Trash scan.
 - Git commands started by background scans run at a lower priority.
 
 ## [0.1.1] - 2026-11-20

@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::cache::{Part, SizeCache};
-use crate::protected::file_id;
+use crate::protected::{Protected, file_id};
 use crate::size::Walker;
 use crate::store::Store;
 
@@ -164,8 +164,9 @@ impl TrashSize {
 /// an item counts while its path in the Trash holds the same file it moved, and once
 /// however often it was put back and trashed again to the same place.
 pub fn size(home: &Path, store: Option<&Store>) -> TrashSize {
-    let trash = home.join(".Trash");
-    if std::fs::read_dir(&trash).is_ok() {
+    if let Some((trash, _)) = trash_root(home)
+        && std::fs::read_dir(&trash).is_ok()
+    {
         let [s] = Walker::new(home)
             .measure(std::slice::from_ref(&trash))
             .try_into()
@@ -179,41 +180,61 @@ pub fn size(home: &Path, store: Option<&Store>) -> TrashSize {
     recorded(store)
 }
 
-/// [`size`] through the size cache, for a reading that repeats. The Trash is measured one
-/// folder down, and what sits in it never changes, so a reading walks only what was
-/// trashed since the last one and the Trash's own files, not the whole of it.
-pub fn size_cached(home: &Path, cache: &SizeCache) -> TrashSize {
-    if let Some(parts) = parts(&home.join(".Trash")) {
-        let look = cache.look(&parts, home);
-        let (sizes, _) = cache.measure(&parts, &look, home, &[]);
-        // The last part is the Trash itself. A folder in it that cannot be read is left
-        // out, as one walk of the Trash would skip it.
-        if sizes.last().is_some_and(|s| s.error.is_none()) {
-            return TrashSize::All {
-                bytes: sizes
-                    .iter()
-                    .filter(|s| s.error.is_none())
-                    .map(|s| s.size.allocated)
-                    .sum(),
-            };
-        }
+/// Keep names of unrelated items in the Trash out of the persistent size cache.
+pub struct TrashCache(SizeCache);
+
+impl Default for TrashCache {
+    fn default() -> Self {
+        Self(SizeCache::new(Store::in_memory().ok()))
     }
-    recorded(cache.store())
 }
 
-/// The Trash cut for the cache: each folder in it whole, then the Trash with only its own
-/// files. `None` when the Trash cannot be listed.
-fn parts(trash: &Path) -> Option<Vec<Part>> {
-    let mut parts: Vec<Part> = std::fs::read_dir(trash)
-        .ok()?
-        .flatten()
-        // From the directory entry, so a symlink is never taken for a folder.
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| Part::whole(e.path()))
-        .collect();
+impl TrashCache {
+    /// Measure each folder separately so unchanged contents survive a UI refresh.
+    /// The persistent store is only for the fallback record of Scry's own moves.
+    pub fn size(&self, home: &Path, store: Option<&Store>) -> TrashSize {
+        let Some(parts) = parts(home) else {
+            return recorded(store);
+        };
+        let look = self.0.look(&parts, home);
+        let (sizes, _) = self.0.measure(&parts, &look, home, &[]);
+        if sizes.last().is_none_or(|s| s.error.is_some()) {
+            return recorded(store);
+        }
+        TrashSize::All {
+            bytes: sizes
+                .iter()
+                .filter(|s| s.error.is_none())
+                .map(|s| s.size.allocated)
+                .sum(),
+        }
+    }
+}
+
+/// Validate before listing. A link named `.Trash` must never redirect a scan.
+fn trash_root(home: &Path) -> Option<(PathBuf, i32)> {
+    let path = home.join(".Trash");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let dev = file_id(&meta).0;
+    if !meta.is_dir() || dev != file_id(&std::fs::metadata(home).ok()?).0 {
+        return None;
+    }
+    Some((Protected::new(home).resolve(&path).outside()?, dev))
+}
+
+/// Preserve the volume boundary of a single walk when promoting children to roots.
+fn parts(home: &Path) -> Option<Vec<Part>> {
+    let (trash, dev) = trash_root(home)?;
+    let mut parts = Vec::new();
+    for entry in std::fs::read_dir(&trash).ok()? {
+        let entry = entry.ok()?;
+        if entry.file_type().ok()?.is_dir() && file_id(&entry.metadata().ok()?).0 == dev {
+            parts.push(Part::whole(entry.path()));
+        }
+    }
     parts.sort_by(|a, b| a.path.cmp(&b.path));
     parts.push(Part {
-        path: trash.to_path_buf(),
+        path: trash,
         top: true,
     });
     Some(parts)
@@ -241,6 +262,41 @@ fn recorded(store: Option<&Store>) -> TrashSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_trash_counts_links_once_and_keeps_paths_out_of_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let trash = home.join(".Trash");
+        let store = Store::open(&home.join("scry.db")).unwrap();
+        let cache = TrashCache::default();
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(trash.join(folder)).unwrap();
+        }
+        std::fs::write(trash.join("a/file"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::hard_link(trash.join("a/file"), trash.join("b/link")).unwrap();
+        std::fs::write(trash.join("loose"), vec![2u8; 8192]).unwrap();
+        std::os::unix::fs::symlink(home.join("Documents"), trash.join("shortcut")).unwrap();
+        let expected = size(&home, None);
+        assert!(expected.bytes() >= 64 * 1024);
+        for _ in 0..2 {
+            assert_eq!(cache.size(&home, Some(&store)), expected);
+        }
+        assert!(store.size_rows().unwrap().is_empty());
+        assert_eq!(cache.0.store().unwrap().size_rows().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn trash_must_be_a_real_folder_outside_protected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join("Documents")).unwrap();
+        std::os::unix::fs::symlink(home.join("Documents"), home.join(".Trash")).unwrap();
+        assert!(parts(&home).is_none());
+        let fallback = TrashSize::Scry { bytes: 0, items: 0 };
+        assert_eq!(size(&home, None), fallback);
+        assert_eq!(TrashCache::default().size(&home, None), fallback);
+    }
 
     #[test]
     fn a_folder_goes_to_the_trash_whole_and_can_be_put_back() {
@@ -295,6 +351,7 @@ mod tests {
         std::fs::set_permissions(home.join(".Trash"), std::fs::Permissions::from_mode(0o000))
             .unwrap();
         let s = size(&home, Some(&store));
+        assert_eq!(TrashCache::default().size(&home, Some(&store)), s);
         std::fs::set_permissions(home.join(".Trash"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         assert_eq!(

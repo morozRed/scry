@@ -109,7 +109,7 @@ fn worth(board: &Board) -> Option<Bars> {
     rows.sort_by_key(|d| std::cmp::Reverse(d.frees));
     Some(Bars {
         title: "Worth cleaning".into(),
-        note: if list.destructive {
+        note: if list.destructive && !list.worktrees_pending {
             format!("≥ {}", disk_bytes(list.reclaimable))
         } else {
             String::new()
@@ -123,8 +123,15 @@ fn worth(board: &Board) -> Option<Bars> {
 
 fn note(board: &Board) -> Option<String> {
     let list = board.disk.ready()?;
-    if list.worktrees_pending && list.items.iter().any(|i| i.size.is_some()) {
-        return Some("cached sizes".into());
+    if list.worktrees_pending {
+        return Some(
+            if list.items.iter().any(|i| i.size.is_some()) {
+                "cached sizes"
+            } else {
+                "checking sizes…"
+            }
+            .into(),
+        );
     }
     list.destructive
         .then(|| format!("≥ {} to clean up", disk_bytes(list.reclaimable)))
@@ -237,6 +244,9 @@ fn outlook(list: &DiskList) -> Vec<(String, Ink)> {
             format!("{}{}", if at_least { "≥ " } else { "" }, bytes(t.bytes())),
             Ink::Text,
         ));
+    }
+    if list.worktrees_pending && list.destructive {
+        return out;
     }
     out.push((" · ".into(), Ink::Faint));
     if list.destructive {

@@ -150,10 +150,7 @@ impl SizeCache {
         let present = fsevents::current_id();
         for (i, row) in stored_parts(store, parts).enumerate() {
             let Some(row) = row else { continue };
-            if row.id.0 == dev
-                && row.event_id <= present
-                && std::fs::symlink_metadata(&parts[i].path).is_ok_and(|m| file_id(&m) == row.id)
-            {
+            if row.event_id <= present && matching_metadata(&parts[i], &row, dev).is_some() {
                 sizes[i] = Some(row.size);
             }
         }
@@ -205,13 +202,18 @@ impl SizeCache {
         let mut measured = vec![0; n];
         let mut own_entries = vec![0; n];
         let mut stale_now = vec![false; n];
+        let present = fsevents::current_id();
         for (i, row) in stored_parts(store, parts).enumerate() {
             let Some(row) = row else { continue };
-            let meta = std::fs::symlink_metadata(&parts[i].path);
-            let same = meta
-                .as_ref()
-                .is_ok_and(|m| file_id(m) == row.id && m.dev() as i32 == dev && !m.is_file());
-            if same {
+            let Some(meta) = matching_metadata(&parts[i], &row, dev) else {
+                continue;
+            };
+            // A restored volume can have an event counter older than the stored row.
+            if row.event_id > present {
+                look.stats.lost = true;
+                continue;
+            }
+            if meta.is_dir() {
                 since[i] = row.event_id;
                 stale_now[i] = row.dirty;
             }
@@ -220,15 +222,7 @@ impl SizeCache {
             look.cached[i] = Some(row.size);
         }
         let candidates: Vec<usize> = (0..n).filter(|&i| since[i] != u64::MAX).collect();
-        if candidates.is_empty() {
-            look.stats.history_ms = ms(start);
-            return look;
-        }
-        // A row stamped after the counter's present comes from a log that went back, as on a
-        // restored volume; nothing it says can be trusted.
-        let present = fsevents::current_id();
-        if candidates.iter().any(|&i| since[i] > present) {
-            look.stats.lost = true;
+        if candidates.is_empty() || look.stats.lost {
             look.stats.history_ms = ms(start);
             return look;
         }
@@ -412,6 +406,13 @@ impl SizeCache {
             .measure(&folders);
         which.iter().copied().zip(sizes).collect()
     }
+}
+
+/// Neither a preview nor a refresh should show a previous occupant's size.
+fn matching_metadata(part: &Part, row: &SizeRow, dev: i32) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(&part.path).ok()?;
+    (row.id.0 == dev && file_id(&meta) == row.id && (meta.is_file() || meta.is_dir()))
+        .then_some(meta)
 }
 
 /// Each requested part's latest row that can participate in hard-link attribution.
@@ -652,7 +653,9 @@ mod tests {
         fs::rename(home.join("x"), home.join("old")).unwrap();
         fs::create_dir_all(home.join("x")).unwrap();
         assert_eq!(c.preview(&parts, &home), [None]);
-        assert_eq!(c.look(&parts, &home).stale, [true]);
+        let look = c.look(&parts, &home);
+        assert_eq!(look.stale, [true]);
+        assert_eq!(look.cached, [None]);
     }
 
     #[test]
@@ -801,6 +804,7 @@ mod tests {
         let l = c.look(&parts, &home);
         assert_eq!(l.stale, [true]);
         assert!(l.stats.lost);
+        assert_eq!(l.cached, [None]);
     }
 
     #[test]
