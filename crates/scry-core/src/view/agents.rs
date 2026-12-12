@@ -75,6 +75,7 @@ pub fn reap_targets(rows: &[AgentRow]) -> Vec<Target> {
                 (row.ancestors, row.depth),
                 i,
                 Target {
+                    port: None,
                     pid,
                     start_us: row.start_us,
                     command: row.label.clone(),
@@ -103,6 +104,7 @@ pub fn stop_target(rows: &[AgentRow], index: usize) -> Option<Target> {
         .filter(|s| s.pid != Some(pid))
         .map(AgentRow::session_name);
     Some(Target {
+        port: None,
         pid,
         start_us: row.start_us,
         command: row.label.clone(),
@@ -652,6 +654,7 @@ mod tests {
                     remote_port: 0,
                     state: Some(TcpState::Listen),
                     pid: 1000,
+                    last_pid: None,
                     epid: 1000,
                     uid: 501,
                 }],

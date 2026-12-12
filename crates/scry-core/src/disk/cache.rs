@@ -24,8 +24,6 @@ use crate::protected::file_id;
 use crate::size::{SubtreeSize, Walker, attribute_links, measure_file};
 use crate::store::{SizeRow, Store};
 
-/// How long the FSEvents history may take before every size counts as stale.
-const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A folder with more entries than this is measured in parts from then on. A browser's
 /// cache or a build's output changes all the time, and rereading 200,000 entries for each
 /// change took most of a warm reading on the reference Mac.
@@ -139,6 +137,33 @@ impl SizeCache {
             .collect()
     }
 
+    /// The last measured sizes for a provisional view. Every size is still stale until
+    /// the complete layout checks the history in [`Self::look`].
+    pub fn preview(&self, parts: &[Part], home: &Path) -> Vec<Option<SubtreeSize>> {
+        let mut sizes = vec![None; parts.len()];
+        let Some((store, dev, uuid)) = self.volume_log(home) else {
+            return sizes;
+        };
+        if store.size_log().ok().flatten().as_deref() != Some(uuid.as_str()) {
+            return sizes;
+        }
+        let present = fsevents::current_id();
+        for (i, row) in stored_parts(store, parts).enumerate() {
+            let Some(row) = row else { continue };
+            if row.event_id <= present && matching_metadata(&parts[i], &row, dev).is_some() {
+                sizes[i] = Some(row.size);
+            }
+        }
+        attribute_links(sizes.iter_mut().flatten());
+        sizes
+    }
+
+    fn volume_log(&self, home: &Path) -> Option<(&Store, i32, String)> {
+        let store = self.store()?;
+        let dev = std::fs::metadata(home).ok()?.dev() as i32;
+        Some((store, dev, fsevents::log_uuid(dev)?))
+    }
+
     /// The cached size of each part and whether it is stale. Parts that no change touched
     /// are marked good up to now, so the next look reads only the history after this one.
     pub fn look(&self, parts: &[Part], home: &Path) -> Look {
@@ -162,13 +187,7 @@ impl SizeCache {
                 ..CacheStats::default()
             },
         };
-        let Some(store) = &self.store else {
-            return look;
-        };
-        let Some(dev) = std::fs::metadata(home).ok().map(|m| m.dev() as i32) else {
-            return look;
-        };
-        let Some(uuid) = fsevents::log_uuid(dev) else {
+        let Some((store, dev, uuid)) = self.volume_log(home) else {
             return look;
         };
         let logged = store.size_log().ok().flatten();
@@ -178,34 +197,23 @@ impl SizeCache {
                 return look;
             }
         }
-        // Paths compare by component, so `x` and an older Scry's `x/` are one key: the row
-        // checked last wins.
-        let mut rows: HashMap<(PathBuf, bool), SizeRow> = HashMap::new();
-        for r in store.size_rows().unwrap_or_default() {
-            let key = (r.path.clone(), r.top);
-            if rows.get(&key).is_none_or(|old| old.event_id < r.event_id) {
-                rows.insert(key, r);
-            }
-        }
-
         // A part is a candidate when its row is for the same folder on the logged volume.
         let mut since = vec![u64::MAX; n];
         let mut measured = vec![0; n];
         let mut own_entries = vec![0; n];
         let mut stale_now = vec![false; n];
-        for (i, p) in parts.iter().enumerate() {
-            let Some(row) = rows.remove(&(p.path.clone(), p.top)) else {
+        let present = fsevents::current_id();
+        for (i, row) in stored_parts(store, parts).enumerate() {
+            let Some(row) = row else { continue };
+            let Some(meta) = matching_metadata(&parts[i], &row, dev) else {
                 continue;
             };
-            // An older Scry counted hard-linked files into the size and kept no list of them.
-            if row.size.links.is_none() {
+            // A restored volume can have an event counter older than the stored row.
+            if row.event_id > present {
+                look.stats.lost = true;
                 continue;
             }
-            let meta = std::fs::symlink_metadata(&p.path);
-            let same = meta
-                .as_ref()
-                .is_ok_and(|m| file_id(m) == row.id && m.dev() as i32 == dev && !m.is_file());
-            if same {
+            if meta.is_dir() {
                 since[i] = row.event_id;
                 stale_now[i] = row.dirty;
             }
@@ -214,21 +222,18 @@ impl SizeCache {
             look.cached[i] = Some(row.size);
         }
         let candidates: Vec<usize> = (0..n).filter(|&i| since[i] != u64::MAX).collect();
-        if candidates.is_empty() {
-            look.stats.history_ms = ms(start);
-            return look;
-        }
-        // A row stamped after the counter's present comes from a log that went back, as on a
-        // restored volume; nothing it says can be trusted.
-        let present = fsevents::current_id();
-        if candidates.iter().any(|&i| since[i] > present) {
-            look.stats.lost = true;
+        if candidates.is_empty() || look.stats.lost {
             look.stats.history_ms = ms(start);
             return look;
         }
         let oldest = candidates.iter().map(|&i| since[i]).min().unwrap_or(0);
         let watch = outermost(candidates.iter().map(|&i| parts[i].path.as_path()));
-        let history = fsevents::since(&watch, oldest, HISTORY_TIMEOUT);
+        let reusable = candidates
+            .iter()
+            .copied()
+            .filter(|&i| !stale_now[i])
+            .filter_map(|i| look.cached[i].as_ref());
+        let history = fsevents::since(&watch, oldest, history_timeout(reusable));
         look.stats.history_ms = ms(start);
         if history.lost {
             look.stats.lost = true;
@@ -403,6 +408,35 @@ impl SizeCache {
     }
 }
 
+/// Neither a preview nor a refresh should show a previous occupant's size.
+fn matching_metadata(part: &Part, row: &SizeRow, dev: i32) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(&part.path).ok()?;
+    (row.id.0 == dev && file_id(&meta) == row.id && (meta.is_file() || meta.is_dir()))
+        .then_some(meta)
+}
+
+/// Each requested part's latest row that can participate in hard-link attribution.
+fn stored_parts<'a>(
+    store: &Store,
+    parts: &'a [Part],
+) -> impl Iterator<Item = Option<SizeRow>> + 'a {
+    // Paths compare by component, so `x` and an older Scry's `x/` are one key.
+    let mut rows: HashMap<Part, SizeRow> = HashMap::new();
+    for r in store.size_rows().unwrap_or_default() {
+        let key = Part {
+            path: r.path.clone(),
+            top: r.top,
+        };
+        if rows.get(&key).is_none_or(|old| old.event_id < r.event_id) {
+            rows.insert(key, r);
+        }
+    }
+    // Older rows counted the hard links into the size and kept no list of them.
+    parts
+        .iter()
+        .map(move |p| rows.remove(p).filter(|r| r.size.links.is_some()))
+}
+
 /// The paths with no other path above them, which is all FSEvents needs to watch.
 fn outermost<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
     let mut v: Vec<&Path> = paths.collect();
@@ -417,6 +451,15 @@ fn outermost<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<PathBuf> {
     out
 }
 
+/// Walking 150,000 files took 11 s on the reference Mac. Allow up to ten extra seconds
+/// for history when it could spare at least that much walking.
+fn history_timeout<'a>(reusable: impl Iterator<Item = &'a SubtreeSize>) -> Duration {
+    let entries = reusable.fold(0u64, |total, size| {
+        total.saturating_add(size.files).saturating_add(size.dirs)
+    });
+    Duration::from_secs(if entries >= 150_000 { 15 } else { 5 })
+}
+
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
@@ -426,6 +469,20 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn history_can_take_longer_when_a_full_walk_would_be_expensive() {
+        let files = SubtreeSize {
+            files: 149_999,
+            ..Default::default()
+        };
+        let dir = SubtreeSize {
+            dirs: 1,
+            ..Default::default()
+        };
+        assert_eq!(history_timeout([&files].into_iter()).as_secs(), 5);
+        assert_eq!(history_timeout([&files, &dir].into_iter()).as_secs(), 15);
+    }
 
     /// A cache over `dir`, once fseventsd has taken in the test's setup, so the setup
     /// never shows up as a change since the first reading.
@@ -480,6 +537,16 @@ mod tests {
         assert_eq!(warm.cached[1].as_ref().unwrap().size.allocated, b_before);
 
         fs::write(caches.join("b/g"), vec![4u8; 256 * 1024]).unwrap();
+        let store = c.store().unwrap();
+        let rows = store.size_rows().unwrap();
+        let preview = c.preview(&parts, &home);
+        assert_eq!(preview[1].as_ref().unwrap().size.allocated, b_before);
+        assert_eq!(
+            store.size_rows().unwrap(),
+            rows,
+            "a preview never advances the history"
+        );
+
         let changed = look_until(&c, &parts, &home, &[false, true, false]);
         assert_eq!(changed.stale, [false, true, false], "only b changed");
         let (sizes, stats) = c.measure(&parts, &changed, &home, &[]);
@@ -585,7 +652,10 @@ mod tests {
         c.measure(&parts, &l, &home, &[]);
         fs::rename(home.join("x"), home.join("old")).unwrap();
         fs::create_dir_all(home.join("x")).unwrap();
-        assert_eq!(c.look(&parts, &home).stale, [true]);
+        assert_eq!(c.preview(&parts, &home), [None]);
+        let look = c.look(&parts, &home);
+        assert_eq!(look.stale, [true]);
+        assert_eq!(look.cached, [None]);
     }
 
     #[test]
@@ -599,10 +669,14 @@ mod tests {
         let l = c.look(&parts, &home);
         c.measure(&parts, &l, &home, &[]);
         let store = c.store().unwrap();
-        assert_eq!(store.size_rows().unwrap().len(), 1);
+        let rows = store.size_rows().unwrap();
+        assert_eq!(rows.len(), 1);
         store
             .reset_sizes("00000000-0000-0000-0000-000000000000")
             .unwrap();
+        store.put_size_rows(&rows).unwrap();
+        assert_eq!(c.preview(&parts, &home), [None]);
+        assert_eq!(store.size_rows().unwrap(), rows);
         let l = c.look(&parts, &home);
         assert_eq!(l.stale, [true]);
         assert!(l.stats.lost, "a different log reads as lost history");
@@ -638,6 +712,14 @@ mod tests {
             "counted once: {cold:?}"
         );
         assert!(cold.iter().all(|s| s.shared_links));
+        let preview = c.preview(&parts, &home);
+        assert_eq!(
+            preview
+                .iter()
+                .map(|s| s.as_ref().unwrap().size)
+                .collect::<Vec<_>>(),
+            cold.iter().map(|s| s.size).collect::<Vec<_>>()
+        );
 
         // Only the part the link was not counted in changes.
         let zero = cold
@@ -718,9 +800,11 @@ mod tests {
         let mut rows = store.size_rows().unwrap();
         rows[0].event_id = fsevents::current_id() + 1_000_000_000;
         store.put_size_rows(&rows).unwrap();
+        assert_eq!(c.preview(&parts, &home), [None]);
         let l = c.look(&parts, &home);
         assert_eq!(l.stale, [true]);
         assert!(l.stats.lost);
+        assert_eq!(l.cached, [None]);
     }
 
     #[test]

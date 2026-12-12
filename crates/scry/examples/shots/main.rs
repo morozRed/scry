@@ -272,6 +272,7 @@ fn confirmed(app: &mut App) {
         .enumerate()
         .map(|(i, t)| Done {
             target: ReapTarget {
+                port: t.port,
                 id: ProcId {
                     pid: t.pid,
                     start_us: 0,

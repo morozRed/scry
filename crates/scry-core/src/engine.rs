@@ -12,7 +12,7 @@ use anyhow::Result;
 use crate::catalog::{self, Role};
 use crate::home::Home;
 use crate::label::{self, CommandLabel, Facts, LiveFiles};
-use crate::model::{ProcId, Project, Proto, Snapshot, Stamps};
+use crate::model::{ProcId, Project, Proto, Snapshot, Socket, Stamps};
 use crate::sys::procinfo::ArgsReader;
 use crate::sys::pulse::PulseSampler;
 use crate::{keep, project, sys};
@@ -88,7 +88,7 @@ impl Engine {
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
         let mut snap = sys::scan()?;
-        snap.sockets = sys::sockets::read_all()?;
+        snap.sockets = attributed_sockets(&snap)?;
         self.files.refresh();
         let live: HashSet<ProcId> = snap.processes.iter().map(|p| p.id).collect();
         self.args.retain(|id, _| live.contains(id));
@@ -264,6 +264,48 @@ fn held(pid: i32, candidates: Option<&Vec<(Proto, u16)>>) -> Vec<u16> {
     }
 }
 
+/// A worker may have touched its parent's listener last. A matching port alone is
+/// insufficient: even on one address a family can own several independent sockets.
+fn attributed_sockets(snap: &Snapshot) -> Result<Vec<Socket>> {
+    let parents: HashMap<_, _> = snap.own_processes().map(|p| (p.id.pid, p.ppid)).collect();
+    let mut open = HashMap::new();
+    let mut sockets = Vec::new();
+    for proto in [Proto::Tcp, Proto::Udp] {
+        for (mut socket, handle) in sys::sockets::read_with_handles(proto)? {
+            if handle != 0 && socket.is_listening() {
+                let key = (proto, socket.local_port, handle);
+                let head = family_head(&parents, socket.pid, |parent| {
+                    open.entry(parent)
+                        .or_insert_with(|| sys::sockets::listeners(parent).unwrap_or_default())
+                        .contains(&key)
+                });
+                if head != socket.pid {
+                    socket.last_pid = Some(socket.pid);
+                    socket.pid = head;
+                }
+            }
+            sockets.push(socket);
+        }
+    }
+    Ok(sockets)
+}
+
+/// Only follow the viewer's own, uninterrupted chain of holders. Fail back to
+/// the observed pid if a racy process table contains a cycle.
+fn family_head(parents: &HashMap<i32, i32>, pid: i32, mut holds: impl FnMut(i32) -> bool) -> i32 {
+    let mut head = pid;
+    for _ in 0..parents.len() {
+        let Some(&parent) = parents.get(&head) else {
+            return head;
+        };
+        if parent <= 1 || !parents.contains_key(&parent) || !holds(parent) {
+            return head;
+        }
+        head = parent;
+    }
+    pid
+}
+
 fn confirmed(table: &[(Proto, u16)], open: &[(Proto, u16)]) -> Vec<u16> {
     let mut ports: Vec<u16> = table
         .iter()
@@ -371,6 +413,86 @@ mod tests {
         let open = [(Proto::Tcp, 8080), (Proto::Udp, 3000), (Proto::Udp, 5353)];
         assert_eq!(confirmed(&table, &open), [5353, 8080]);
         assert_eq!(confirmed(&table, &[]), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn a_listener_belongs_to_the_head_of_the_family_that_holds_it() {
+        let parents = HashMap::from([(1320, 1), (1330, 1320), (1331, 1330), (1340, 1200)]);
+        assert_eq!(family_head(&parents, 1331, |_| true), 1320);
+        assert_eq!(family_head(&parents, 1331, |pid| pid == 1320), 1331);
+        assert_eq!(family_head(&parents, 1331, |pid| pid == 1330), 1330);
+        // Unknown and other users' processes are absent from this map.
+        assert_eq!(family_head(&parents, 1340, |_| true), 1340);
+        assert_eq!(family_head(&parents, 99_999, |_| true), 99_999);
+        let deep = (100..120).map(|pid| (pid, pid - 1)).collect();
+        assert_eq!(family_head(&deep, 119, |_| true), 100);
+        let cycle = HashMap::from([(100, 101), (101, 100)]);
+        assert_eq!(family_head(&cycle, 101, |_| true), 101);
+    }
+
+    /// The child either uses an inherited listener or opens its own on the same port.
+    /// Closing stdin releases it and lets the parent reap it, even on a failed assertion.
+    #[test]
+    fn only_a_shared_listener_belongs_to_the_parent() {
+        let script = r#"
+import os, socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen()
+port = s.getsockname()[1]
+child = os.fork()
+if child == 0:
+    if sys.argv[1] == "separate":
+        s.close()
+        s = socket.socket(socket.AF_INET6)
+        s.bind(("::1", port))
+        s.listen()
+    else:
+        s.settimeout(0.1)
+        try:
+            s.accept()
+        except OSError:
+            pass
+    print(port, os.getpid(), flush=True)
+    sys.stdin.read()
+    os._exit(0)
+os.waitpid(child, 0)
+"#;
+        for mode in ["shared", "separate"] {
+            let mut parent = Command::new("python3")
+                .args(["-c", script, mode])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(parent.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let (port, child) = line.trim().split_once(' ').expect("port and worker");
+            let (port, child): (u16, i32) = (port.parse().unwrap(), child.parse().unwrap());
+            let pid = parent.id() as i32;
+            let snap = Engine::new().snapshot().unwrap();
+            parent.wait().unwrap();
+            let mut named: Vec<_> = snap
+                .sockets
+                .iter()
+                .filter(|s| s.proto == Proto::Tcp && s.is_listening() && s.local_port == port)
+                .map(|s| s.pid)
+                .collect();
+            named.sort_unstable();
+            if mode == "shared" {
+                assert_eq!(named, [pid]);
+            } else {
+                let mut expected = [pid, child];
+                expected.sort_unstable();
+                assert_eq!(named, expected);
+                assert!(matches!(
+                    crate::control::resolve(&snap, crate::control::Target::Port(port)),
+                    Err(crate::control::Refusal::Ambiguous { .. })
+                ));
+            }
+        }
     }
 
     /// A Python process that opens a listener, forks a child that keeps it, and execs into a

@@ -289,6 +289,7 @@ fn act(req: &Request) -> std::result::Result<Report, String> {
         .targets
         .iter()
         .map(|t| ReapTarget {
+            port: t.port,
             // A row without a start time cannot pass the identity check, so it is refused.
             id: ProcId {
                 pid: t.pid,
@@ -339,13 +340,17 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
     scry_core::sys::yield_to_the_user();
     let cache = SizeCache::open(&s.paths);
     let home = &s.worktrees.home;
+    // Sized last in each reading, so the lists never wait for it; until then the one from
+    // the reading before shows.
+    let trash_cache = disk::trash::TrashCache::default();
+    let mut trash = None;
     while asks.recv().is_ok() {
         while asks.try_recv().is_ok() {}
         let now = unix_now();
         // Each reading offers what the config allows now.
         let destructive = clean::destructive_now(&s.paths);
-        let disk = |items: &[disk::Item], pending| {
-            let list = disk::view(items, &cache, &s.paths, destructive, pending);
+        let disk = |items: &[disk::Item], pending, trash: &Option<disk::trash::TrashSize>| {
+            let list = disk::view(items, &cache, &s.paths, destructive, pending, trash.clone());
             Update::Disk(Box::new(Load::Ready(list)))
         };
         let worktrees = |scan: &WorktreeScan, sizing| {
@@ -354,11 +359,12 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
         };
         let split = cache.split();
         let found = catalog::locate(home, &s.worktrees.roots, &[]);
-        let mut layout = Layout::new(&found, None, home, now, &split);
-        let look = cache.look(&layout.parts, home);
-        layout.fill(&look.cached, &look.changed());
-        if tx.send(disk(&layout.items, true)).is_err() {
-            return;
+        {
+            let mut layout = Layout::new(&found, None, home, now, &split);
+            layout.preview(&cache, home);
+            if tx.send(disk(&layout.items, true, &trash)).is_err() {
+                return;
+            }
         }
 
         let mut scan = worktree::scan(&s.worktrees);
@@ -370,7 +376,7 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
         layout.relabel(&scan, home, now);
         let sizing = look.stale.iter().any(|&st| st);
         if tx.send(worktrees(&scan, sizing)).is_err()
-            || tx.send(disk(&layout.items, false)).is_err()
+            || tx.send(disk(&layout.items, false, &trash)).is_err()
         {
             return;
         }
@@ -383,8 +389,15 @@ fn read_storage(tx: &mpsc::Sender<Update>, asks: &mpsc::Receiver<()>, s: &Storag
             worktree::apply_sizes(&mut scan, measured);
             layout.relabel(&scan, home, now);
             if tx.send(worktrees(&scan, false)).is_err()
-                || tx.send(disk(&layout.items, false)).is_err()
+                || tx.send(disk(&layout.items, false, &trash)).is_err()
             {
+                return;
+            }
+        }
+        let measured = trash_cache.size(home, cache.store());
+        if trash.as_ref() != Some(&measured) {
+            trash = Some(measured);
+            if tx.send(disk(&layout.items, false, &trash)).is_err() {
                 return;
             }
         }

@@ -6,6 +6,29 @@ All notable changes to Scry are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-12
+
+### Fixed
+
+- The Disk tab shows cached sizes while worktrees load and checks their freshness once
+  the complete list is ready. It hides the cleanup total during the preview and
+  discards cached sizes for folders that have been replaced.
+- Large disk scans give FSEvents more time to report changes before falling back to a
+  full walk.
+- For a server that forks workers, Scry now looks for the parent sharing the
+  listening socket. This lets you stop the server with `scry stop :port` or `x` even
+  when a worker last used the socket.
+- `scry stop :port` checks the port one second after the process exits and reports
+  if it is in use.
+- The Ports view checks that the process still holds the port before sending either
+  SIGTERM or SIGKILL. A server that closed its port while you were confirming is spared.
+
+### Changed
+
+- Disk measures the Trash once per refresh and caches its folder sizes in memory.
+  A symlink or mounted volume no longer redirects a Trash scan.
+- Git commands started by background scans run at a lower priority.
+
 ## [0.1.1] - 2026-11-20
 
 ### Fixed
@@ -131,6 +154,7 @@ The first public release.
 - Folder walks, cleanups and the background recorder run at macOS's utility priority, so
   they give way to your own work.
 
-[Unreleased]: https://github.com/morozRed/scry/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/morozRed/scry/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/morozRed/scry/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/morozRed/scry/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/morozRed/scry/releases/tag/v0.1.0

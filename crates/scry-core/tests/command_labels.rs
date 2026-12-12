@@ -139,6 +139,7 @@ fn outputs(command: &CommandLabel) -> Vec<(&'static str, String)> {
             remote_port: 0,
             state: Some(TcpState::Listen),
             pid: PID,
+            last_pid: None,
             epid: PID,
             uid: 501,
         }],

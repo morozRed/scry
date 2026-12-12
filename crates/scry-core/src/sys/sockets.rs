@@ -83,6 +83,7 @@ const INP_IPV4: u8 = 0x1;
 const INP_IPV6: u8 = 0x2;
 
 // `struct xsocket_n` fields.
+const XSO_SO: usize = 8;
 const SO_PROTOCOL: usize = 36;
 const SO_UID: usize = 64;
 const SO_LAST_PID: usize = 68;
@@ -150,6 +151,15 @@ struct Record<'a> {
 
 /// Walks one `pcblist_n` buffer into sockets.
 pub fn parse(buf: &[u8], proto: Proto) -> Result<Vec<Socket>, PcbError> {
+    parse_with(buf, proto, |s, _| s)
+}
+
+// The opaque socket handle is only meaningful during this scan. Keep it out of snapshots.
+fn parse_with<T>(
+    buf: &[u8],
+    proto: Proto,
+    make: impl Fn(Socket, u64) -> T,
+) -> Result<Vec<T>, PcbError> {
     if buf.len() < XINPGEN_LEN {
         return Err(layout(format!(
             "{} bytes is shorter than xinpgen",
@@ -245,7 +255,7 @@ pub fn parse(buf: &[u8], proto: Proto) -> Result<Vec<Socket>, PcbError> {
         }
         if rec.seen == complete {
             if let Some(s) = socket(&rec, proto, expected_proto, head_gen)? {
-                sockets.push(s);
+                sockets.push(make(s, u64_ne(rec.so, XSO_SO)));
             }
             rec = Record::default();
         }
@@ -307,6 +317,7 @@ fn socket(
         remote_port: u16_be(inp, INP_FPORT),
         state,
         pid: i32_ne(so, SO_LAST_PID),
+        last_pid: None,
         epid: i32_ne(so, SO_E_PID),
         uid: u32_ne(so, SO_UID),
     }))
@@ -363,10 +374,18 @@ fn read_raw(proto: Proto) -> Result<Vec<u8>> {
 
 /// Reads one protocol's table, again if it changed during the copy.
 pub fn read(proto: Proto) -> Result<Vec<Socket>> {
+    read_with(proto, |s, _| s)
+}
+
+pub(crate) fn read_with_handles(proto: Proto) -> Result<Vec<(Socket, u64)>> {
+    read_with(proto, |s, handle| (s, handle))
+}
+
+fn read_with<T>(proto: Proto, make: impl Fn(Socket, u64) -> T) -> Result<Vec<T>> {
     const TRIES: usize = 8;
     let mut last = None;
     for _ in 0..TRIES {
-        match parse(&read_raw(proto)?, proto) {
+        match parse_with(&read_raw(proto)?, proto, &make) {
             Ok(s) => return Ok(s),
             Err(e @ PcbError::Changed { .. }) => last = Some(e),
             Err(e) => return Err(e.into()),
@@ -385,6 +404,7 @@ pub fn read_all() -> Result<Vec<Socket>> {
 const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
 /// `sizeof(struct socket_fdinfo)` from <sys/proc_info.h>, with the offsets Scry reads.
 const SOCKET_FDINFO_LEN: usize = 792;
+const SOI_SO: usize = 160;
 const SOI_PROTOCOL: usize = 180;
 const SOI_FAMILY: usize = 184;
 /// `soi_options`, a `short` holding the `SO_*` flags, `SO_ACCEPTCONN` among them.
@@ -409,6 +429,16 @@ pub fn pid_holds_port(pid: i32, proto: Proto, port: u16) -> Option<bool> {
 /// sockets bound to a port with no peer, as [`Socket::is_listening`] reads the table. `None`
 /// when the process cannot be inspected.
 pub fn listening_ports(pid: i32) -> Option<Vec<(Proto, u16)>> {
+    listeners(pid).map(|sockets| {
+        sockets
+            .into_iter()
+            .map(|(proto, port, _)| (proto, port))
+            .collect()
+    })
+}
+
+/// `soi_so` and `xso_so` identify the same socket across fork, even with SO_REUSEPORT.
+pub(crate) fn listeners(pid: i32) -> Option<Vec<(Proto, u16, u64)>> {
     let mut held = Vec::new();
     each_socket(pid, |info| {
         let kind = i32_ne(info, SOI_KIND);
@@ -430,7 +460,7 @@ pub fn listening_ports(pid: i32) -> Option<Vec<(Proto, u16)>> {
         if let Some(proto) = listening
             && port != 0
         {
-            held.push((proto, port));
+            held.push((proto, port, u64_ne(info, SOI_SO)));
         }
     })?;
     Some(held)

@@ -1048,6 +1048,43 @@ fn disk() -> App {
 }
 
 #[test]
+fn disk_labels_cached_tiles_until_the_complete_list_arrives() {
+    let mut a = design();
+    press(&mut a, "4");
+    if let Load::Ready(list) = &mut a.board.disk {
+        list.worktrees_pending = true;
+        list.sizing = true;
+        for item in &mut list.items {
+            item.stale = true;
+        }
+    }
+    let text = screen(&render(&a, 80, 24));
+    assert!(text.contains("cached sizes") && text.contains("Docker.raw"));
+    assert!(!text.contains("to clean up"));
+    press(&mut a, "v");
+    insta::assert_snapshot!("disk_cached_preview", render(&a, 80, 24));
+    let text = screen(&render(&a, 80, 24));
+    assert!(
+        text.contains("cached sizes") && !text.contains("to clean up"),
+        "{text}"
+    );
+    if let Load::Ready(list) = &mut a.board.disk {
+        for item in &mut list.items {
+            item.size = None;
+            item.frees = None;
+        }
+    }
+    let text = screen(&render(&a, 80, 24));
+    assert!(
+        text.contains("checking sizes…") && !text.contains("to clean up"),
+        "{text}"
+    );
+    a.board.disk = design_board().disk;
+    let text = screen(&render(&a, 80, 24));
+    assert!(!text.contains("cached sizes") && text.contains("35G to clean up"));
+}
+
+#[test]
 fn disk_opens_as_a_treemap_whose_tiles_arrows_move_between() {
     let mut a = App::new(design_board(), Source::Fixture("d".into()), tinted());
     press(&mut a, "4");
@@ -1350,6 +1387,12 @@ fn the_spinner_shows_only_while_a_scan_is_slow_or_asked_for() {
         list.sizing = true;
     }
     assert_eq!(a.activity(slow), "⠋ measuring sizes…");
+    press(&mut a, "4");
+    if let Load::Ready(list) = &mut a.board.disk {
+        list.sizing = true;
+        list.worktrees_pending = true;
+    }
+    assert_eq!(a.activity(slow), "⠋ reading the disk…");
     // A fixture names itself instead.
     assert!(header(&design()).ends_with("fixture design.json "));
 }
@@ -1444,6 +1487,7 @@ fn report(done: &[(i32, bool)]) -> scry_core::reap::Report {
             .iter()
             .map(|&(pid, exited)| Done {
                 target: ReapTarget {
+                    port: None,
                     id: scry_core::ProcId { pid, start_us: 1 },
                     command: "x".into(),
                     session: "claude 4f2c".into(),

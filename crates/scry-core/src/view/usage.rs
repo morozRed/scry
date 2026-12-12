@@ -58,6 +58,7 @@ impl UsageRow {
         let pid = self.pid?;
         self.start_us?;
         (self.state != Some(State::System)).then(|| Target {
+            port: None,
             pid,
             start_us: self.start_us,
             command: self.label.clone(),

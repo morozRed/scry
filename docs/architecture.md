@@ -69,7 +69,11 @@ Inside `scry-core`:
 1. `Engine::snapshot()` reads the process table and the socket table. For your own
    processes it also reads arguments, the working directory and a few environment keys
    (below). Arguments are turned into a command label right away and the raw arguments are
-   dropped; every other environment value is dropped in memory.
+   dropped; every other environment value is dropped in memory. The socket table names the
+   last process to touch a listening socket, often a forked worker. Scry preserves that
+   evidence and follows your process tree up while each parent holds the same socket.
+   It matches the opaque socket handle in the table to each parent's open files during
+   the scan. Separate sockets on the same port remain separate listeners.
 2. `live::Collector` adds history: sessions and recorded ancestry from the store, and hook
    events from the spool that the daemon has not taken yet. Without a store it reads the
    spool in memory and writes nothing.
@@ -166,7 +170,7 @@ reading.
 each signal, SIGKILL included:
 
 1. a kqueue watch is put on the pid, for its exit and for an exec;
-2. a target named by `:port` must still hold that port;
+2. a target named by `:port` or selected in Ports must still hold that port;
 3. the machine and the config are read again: stopping must still be allowed, the process
    must still be yours and not a system process, and for a reap still a leftover of the
    session it was listed under;

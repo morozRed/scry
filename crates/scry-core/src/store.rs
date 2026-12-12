@@ -136,6 +136,13 @@ pub struct Store {
 }
 
 impl Store {
+    /// A temporary store for caches that must not persist filenames on disk.
+    pub(crate) fn in_memory() -> Result<Store> {
+        let mut conn = Connection::open_in_memory()?;
+        migrate(&mut conn)?;
+        Ok(Store { conn })
+    }
+
     /// Opens or creates the store as a 0600 file, in WAL mode, migrated to `SCHEMA_VERSION`.
     pub fn open(path: &Path) -> Result<Store> {
         Store::refuse_newer(path)?;

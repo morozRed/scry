@@ -136,6 +136,10 @@ takes and coloured by kind, with what Scry can clean up hatched. The arrow keys 
 tiles; `v` switches to a list ranked by what deleting each would free. `t` cleans up the
 selected item in the one way it allows.
 
+Disk shows cached sizes while it finds worktrees. A trailing `…` in the list marks a
+size that still needs checking. The Trash is measured once per refresh. Its folder
+sizes are cached in memory until you quit Scry.
+
 ### 5 Worktrees
 
 <picture>
@@ -218,6 +222,12 @@ scry disk --top 40 --json
 scry clean npm-cache             # delete a cache after you type its name
 scry clean worktree:~/sources/acme-wt-old --yes
 ```
+
+When a server forks workers that share its listening socket, `scry why` shows which
+worker used it last and which parent holds it. Both `scry stop :3000` and `x` in Ports
+target that parent and recheck the port before each signal. If separate processes
+listen on the same port, the CLI asks you to choose a PID. After a successful stop by
+port, the CLI checks again after one second and reports any remaining listener.
 
 ### For scripts and agents
 

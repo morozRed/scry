@@ -306,10 +306,12 @@ an effect runs, every 16 ms; then it goes back to waiting for input.
 
 Live data comes from two readers off the UI thread. Process snapshots, which carry the
 ports, are read at start and then every `[tui] refresh_secs` (5 s by default, 1 to 60, 0
-for only on `r`). Worktrees and the disk are read together when either view opens, from
-the size cache in Scry's store: the catalog's items show at once with their cached
-sizes, the worktrees once git has read them, and then the parts that FSEvents says
-changed are walked again. A size shown while its folder is read again ends in `…`.
+for only on `r`). Worktrees and the disk are read together when either view opens.
+Disk labels the catalog preview "cached sizes" while git reads the worktrees. Scry then
+checks the complete list against FSEvents and walks the parts that need measuring.
+In the list, a size ends in `…` while Scry checks or remeasures its folder.
+The preview omits the cleanup total until the worktree list arrives. The Trash
+is measured last, so the list can show updated sizes while it finishes.
 Walking everything once took about 50 s on the reference Mac, so this reading never runs
 on a timer: coming back to the view reads it again when the last reading is over 2
 minutes old. `r` asks for a process reading at once, and on Disk or Worktrees for a disk

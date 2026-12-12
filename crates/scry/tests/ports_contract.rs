@@ -1,4 +1,4 @@
-//! `scry ports --json` lists every listening socket `netstat -anv` shows, with the same pid.
+//! `scry ports --json` lists every listening socket `netstat -anv` shows, including workers sharing a parent’s listener.
 
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -85,12 +85,12 @@ fn scry_ports() -> BTreeSet<Key> {
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| {
-            (
-                r["proto"].as_str().unwrap().to_string(),
-                r["port"].as_u64().unwrap() as u16,
-                r["pid"].as_i64().unwrap() as i32,
-            )
+        .flat_map(|r| {
+            let proto = r["proto"].as_str().unwrap();
+            let port = r["port"].as_u64().unwrap() as u16;
+            std::iter::once(&r["pid"])
+                .chain(r["worker_pids"].as_array().into_iter().flatten())
+                .map(move |pid| (proto.to_owned(), port, pid.as_i64().unwrap() as i32))
         })
         .collect()
 }

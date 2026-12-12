@@ -36,6 +36,9 @@ pub const TERM_GRACE: Duration = Duration::from_secs(3);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(25);
 
+/// Give a supervisor time to reopen the listener before checking the port.
+pub const PORT_WATCH: Duration = Duration::from_secs(1);
+
 /// Executables under these prefixes belong to macOS.
 const SYSTEM_PREFIXES: [&str; 4] = ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"];
 
@@ -522,6 +525,58 @@ fn authorised_signal(
     }
 }
 
+/// A listener still present after the stop. The kernel's last user of the socket
+/// may have exited, so only report a pid if its open files confirm the listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Holder {
+    pub proto: Proto,
+    pub pid: Option<i32>,
+}
+
+impl Holder {
+    pub fn sentence(&self, port: u16) -> String {
+        let label = port_label(self.proto, port);
+        match self.pid {
+            Some(pid) => format!("{label} is in use by pid {pid} after the stop."),
+            None => {
+                format!("{label} is still in use. Scry could not verify the listening process.")
+            }
+        }
+    }
+}
+
+/// Check once at the end of the grace period. A short-lived replacement may have
+/// already gone away, and a process's age cannot tell us why it took the port.
+pub fn port_after(proto: Proto, port: u16, wait: Duration) -> anyhow::Result<Option<Holder>> {
+    std::thread::sleep(wait);
+    let other = match proto {
+        Proto::Tcp => Proto::Udp,
+        Proto::Udp => Proto::Tcp,
+    };
+    for proto in [proto, other] {
+        let mut occupied = false;
+        for (s, handle) in sys::sockets::read_with_handles(proto)? {
+            if s.local_port != port || !s.is_listening() {
+                continue;
+            }
+            occupied = true;
+            if handle != 0
+                && sys::sockets::listeners(s.pid)
+                    .is_some_and(|open| open.contains(&(proto, port, handle)))
+            {
+                return Ok(Some(Holder {
+                    proto,
+                    pid: Some(s.pid),
+                }));
+            }
+        }
+        if occupied {
+            return Ok(Some(Holder { proto, pid: None }));
+        }
+    }
+    Ok(None)
+}
+
 fn wait_gone(host: &impl Host, id: ProcId, timeout: Duration) -> bool {
     let until = Instant::now() + timeout;
     loop {
@@ -609,6 +664,30 @@ mod tests {
             resolve(&snap, Target::Port(9)),
             Err(Refusal::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn port_after_reports_only_a_verified_holder() {
+        let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = s.local_addr().unwrap().port();
+        let me = std::process::id() as i32;
+        let expected = Some(Holder {
+            proto: Proto::Tcp,
+            pid: Some(me),
+        });
+        assert_eq!(
+            port_after(Proto::Tcp, port, Duration::ZERO).unwrap(),
+            expected
+        );
+        assert_eq!(
+            port_after(Proto::Udp, port, Duration::ZERO).unwrap(),
+            expected
+        );
+        let unknown = Holder {
+            proto: Proto::Tcp,
+            pid: None,
+        };
+        assert!(!unknown.sentence(port).contains("pid"));
     }
 
     #[test]

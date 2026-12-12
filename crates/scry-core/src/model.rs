@@ -290,8 +290,11 @@ pub struct Socket {
     pub remote_port: u16,
     /// `None` for UDP.
     pub state: Option<TcpState>,
-    /// The last process that used the socket (`so_last_pid`). This is the pid netstat shows.
+    /// The listening parent when a worker shares its socket, otherwise `so_last_pid`.
     pub pid: i32,
+    /// The kernel's `so_last_pid` when it differs from the listener shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pid: Option<i32>,
     /// The process the socket acts for when another one opened it (`so_e_pid`).
     pub epid: i32,
     pub uid: u32,

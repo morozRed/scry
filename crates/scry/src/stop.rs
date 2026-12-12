@@ -13,6 +13,8 @@ use scry_core::reap::{StopJudge, StoreAudit};
 use serde_json::{Value, json};
 
 /// Stop one of your processes by pid or by the port it holds. Sends SIGTERM and waits 3 s.
+/// For `:port`, targets the parent sharing a worker's listening socket. Checks the
+/// port again one second after exit and reports if it is in use.
 /// Exits 0 when the process stopped, 1 when nothing was signalled, 2 when it is still
 /// running, and 64 when the arguments are wrong. `destructive = false` in the config refuses.
 #[derive(Args)]
@@ -97,8 +99,25 @@ pub fn run(a: StopArgs) -> Result<()> {
         (None, Some(r)) => refuse(a.json, Some(&t), json!(r), &r.to_string()),
         (None, None) => unreachable!("a stop either acts or says why not"),
     };
+    let (after, message) = match (t.port, &outcome) {
+        (Some((proto, port)), Outcome::Exited { .. }) => {
+            match control::port_after(proto, port, control::PORT_WATCH) {
+                Ok(holder) => (holder, holder.map(|h| h.sentence(port))),
+                Err(_) => (
+                    None,
+                    Some(format!("Scry could not check :{port} after the stop.")),
+                ),
+            }
+        }
+        _ => (None, None),
+    };
     if a.json {
-        let out = json!({ "target": t, "outcome": outcome });
+        let out = json!({
+            "target": t,
+            "outcome": outcome,
+            "port_after": after,
+            "message": message,
+        });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         match &outcome {
@@ -113,6 +132,9 @@ pub fn run(a: StopArgs) -> Result<()> {
             Outcome::KillRefused { why, .. } => {
                 println!("pid {pid} ({what}) is still running; SIGKILL was not sent: {why}")
             }
+        }
+        if let Some(message) = message {
+            println!("{message}");
         }
     }
     if matches!(

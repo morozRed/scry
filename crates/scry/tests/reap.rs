@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 /// Kills what a test started if it fails halfway.
-struct Started(Vec<i32>);
+struct Started(Vec<scry_core::ProcId>);
 
 impl Drop for Started {
     fn drop(&mut self) {
-        for &pid in &self.0 {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        for &id in &self.0 {
+            if scry_core::sys::proc_id(id.pid) == Some(id) {
+                unsafe { libc::kill(id.pid, libc::SIGKILL) };
+            }
         }
     }
 }
@@ -68,6 +70,8 @@ impl Fixture {
 
         let mut agent = Command::new(&agent_exe);
         agent
+            // An outer agent's live session stamp would spare this synthetic tree.
+            .env_clear()
             .args(["fixture_agent", "--exact", "--nocapture", "--quiet"])
             .env("SCRY_FIXTURE_AGENT", std::env::current_exe().unwrap())
             .env("SCRY_FIXTURE_SESSION", &session)
@@ -93,7 +97,12 @@ impl Fixture {
                 break (c.parse().unwrap(), g.parse().unwrap());
             }
         };
-        let started = Started(vec![child, grandchild]);
+        let started = Started(
+            [child, grandchild]
+                .into_iter()
+                .map(|pid| scry_core::sys::proc_id(pid).expect("live fixture"))
+                .collect(),
+        );
         // Something of the user's that no session owns.
         let bystander = Command::new("/bin/sleep").arg("60").spawn().unwrap();
         writeln!(agent.stdin.take().unwrap(), "go").unwrap();
