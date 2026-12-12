@@ -37,11 +37,13 @@ fn scan() -> (scry_core::Snapshot, Lineage) {
     (snap, lineage)
 }
 
-struct Reap(i32);
+struct Reap(scry_core::ProcId);
 
 impl Drop for Reap {
     fn drop(&mut self) {
-        unsafe { libc::kill(self.0, libc::SIGKILL) };
+        if scry_core::sys::proc_id(self.0.pid) == Some(self.0) {
+            unsafe { libc::kill(self.0.pid, libc::SIGKILL) };
+        }
     }
 }
 
@@ -55,6 +57,8 @@ fn a_child_that_ignores_sighup_outlives_its_agent_as_a_stamped_leftover() {
 
     let mut agent = Command::new(&agent_exe);
     agent
+        // An outer agent's live session stamp would spare this synthetic tree.
+        .env_clear()
         .args(["fixture_agent", "--exact", "--nocapture", "--quiet"])
         .env("SCRY_FIXTURE_AGENT", std::env::current_exe().unwrap())
         .stdin(Stdio::piped())
@@ -80,7 +84,7 @@ fn a_child_that_ignores_sighup_outlives_its_agent_as_a_stamped_leftover() {
             break pid.parse().unwrap();
         }
     };
-    let _reap = Reap(child);
+    let reap = Reap(scry_core::sys::proc_id(child).expect("live fixture"));
 
     // While the agent runs, it is a Claude Code session and its child is not a leftover.
     let (snap, l) = scan();
@@ -95,6 +99,7 @@ fn a_child_that_ignores_sighup_outlives_its_agent_as_a_stamped_leftover() {
     );
 
     // The child ignores SIGHUP, as a dev server left in a closed terminal would.
+    assert_eq!(scry_core::sys::proc_id(child), Some(reap.0));
     unsafe { libc::kill(child, libc::SIGHUP) };
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(unsafe { libc::kill(child, 0) }, 0, "survived SIGHUP");

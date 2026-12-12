@@ -1156,6 +1156,8 @@ mod tests {
             gone.wait().unwrap();
             let mut launcher = Command::new("/bin/bash");
             launcher
+                // The helper must lose its only session stamp when it execs.
+                .env_clear()
                 .args([
                     "-c",
                     r#""$0" reap::tests::stamped_helper --exact --nocapture --quiet </dev/null >/dev/null 2>&1 & echo $!"#,
